@@ -42,23 +42,57 @@ def damage_score(im: Image.Image, size: int = 384, band_px: int = 4) -> float:
     ground, so the transparent band hugging the contour matches the transparent region's
     dominant color. When a remover bit into artwork, the band still carries the art's
     colors — content continuity across the alpha edge is the damage signature.
-    Returns -2.0 when RGB under transparency was zeroed/flattened (signal unavailable).
+    Returns -2.0 when RGB under transparency was wiped to a constant color (signal unavailable).
     """
-    im = im.convert("RGBA")
-    im.thumbnail((size, size))
-    arr = np.asarray(im, np.float32) / 255.0
-    a = arr[:, :, 3] > 0.5
-    t = ~a
-    if a.sum() < 500 or t.sum() < 500:
+    rgba = im.convert("RGBA")
+    # Split RGB and alpha BEFORE resizing: Pillow's RGBA thumbnail/resize premultiplies color
+    # by alpha, which destroys hidden RGB under alpha=0 and bleeds foreground color across edges.
+    rgb_im = rgba.convert("RGB")
+    a_im = rgba.getchannel("A")
+    # Check hidden-RGB constancy strictly on fully transparent pixels (a == 0) at native
+    # resolution in uint8 so anti-aliased fringe pixels never hide a wiped background.
+    a_raw = np.asarray(a_im)
+    t0_raw = a_raw == 0
+    if int((a_raw > 127).sum()) < 500 or int(t0_raw.sum()) < 500:
         return 0.0
-    rgb_t = arr[t][:, :3]
-    if rgb_t.std() < 0.02:  # RGB wiped under transparency — continuity signal gone
+    rgb_raw_u8 = np.asarray(rgb_im)
+    rgb_t_u8 = rgb_raw_u8[t0_raw]
+    if int((rgb_t_u8.max(axis=0).astype(np.int16) - rgb_t_u8.min(axis=0).astype(np.int16)).max()) <= 1:
         return -2.0
-    bg_est = np.median(rgb_t, axis=0)
-    band = t & ndimage.binary_dilation(a, iterations=band_px)
-    if band.sum() < 100:
+
+    w, h = rgba.size
+    if max(w, h) > size:
+        scale = size / max(w, h)
+        new_sz = (max(1, round(w * scale)), max(1, round(h * scale)))
+        # Transparency-weighted RGB resampling: opaque pixels have weight 0 so foreground color
+        # never bleeds into transparent pixels during downsampling.
+        t_weight = t0_raw.astype(np.float32)
+        rgb_f = rgb_raw_u8.astype(np.float32) / 255.0
+        w_down = np.asarray(
+            Image.fromarray(t_weight, mode="F").resize(new_sz, Image.BILINEAR), np.float32
+        )
+        rgb_ch = [
+            np.asarray(
+                Image.fromarray((rgb_f[:, :, c] * t_weight), mode="F").resize(new_sz, Image.BILINEAR),
+                np.float32,
+            )
+            for c in range(3)
+        ]
+        rgb = np.stack(rgb_ch, axis=-1) / np.maximum(w_down[:, :, None], 1e-6)
+        a = np.asarray(a_im.resize(new_sz, Image.NEAREST), np.float32) / 255.0 > 0.5
+        t = (~a) & (w_down > 0.25)
+    else:
+        rgb = rgb_raw_u8.astype(np.float32) / 255.0
+        a = a_raw > 127
+        t = t0_raw
+
+    if int(a.sum()) < 100 or int(t.sum()) < 100:
         return 0.0
-    d = np.linalg.norm(arr[band][:, :3] - bg_est, axis=1) / np.sqrt(3.0)
+    bg_est = np.median(rgb[t], axis=0)
+    band = t & ndimage.binary_dilation(a, iterations=band_px)
+    if int(band.sum()) < 100:
+        return 0.0
+    d = np.linalg.norm(rgb[band] - bg_est, axis=1) / np.sqrt(3.0)
     return float((d > 0.12).mean())
 
 
@@ -72,7 +106,8 @@ def main() -> None:
     with args.out.open("w") as f:
         for i, path in enumerate(sorted(args.dir.rglob("*.png"))):
             try:
-                s = fn(Image.open(path))
+                with Image.open(path) as im:
+                    s = fn(im)
             except Exception:  # noqa: BLE001 — corpus files can be arbitrarily broken
                 s = -1.0
             f.write(f"{path}\t{s:.4f}\n")

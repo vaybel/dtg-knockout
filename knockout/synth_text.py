@@ -10,7 +10,6 @@ thin-stroke fonts. Alpha is exact by construction.
 from __future__ import annotations
 
 import argparse
-import glob
 import random
 from pathlib import Path
 
@@ -22,6 +21,9 @@ FONT_DIRS = [
     "/System/Library/Fonts/Supplemental",
     "/Library/Fonts",
     str(Path.home() / "Library/Fonts"),
+    "/usr/share/fonts",
+    "/usr/local/share/fonts",
+    str(Path.home() / ".local/share/fonts"),
 ]
 
 WORDS = (
@@ -48,18 +50,28 @@ def _covers_latin(font: ImageFont.FreeTypeFont) -> bool:
                 and (a == g).all() and (g == e).all())
 
 
-def load_fonts() -> list[str]:
+def load_fonts(extra_dirs: list[str] | None = None) -> list[str]:
     ok = []
-    for d in FONT_DIRS:
-        for f in glob.glob(d + "/*.tt[fc]") + glob.glob(d + "/*.otf"):
-            try:
-                font = ImageFont.truetype(f, 48)
-                if _covers_latin(font):
-                    ok.append(f)
-            except OSError:
-                continue
+    dirs = list(extra_dirs or []) + FONT_DIRS
+    exts = ("*.ttf", "*.ttc", "*.otf")
+    seen: set[Path] = set()
+    for d in dirs:
+        root = Path(d)
+        if not root.exists():
+            continue
+        for pat in exts:
+            for p in root.rglob(pat):
+                if p in seen:
+                    continue
+                seen.add(p)
+                try:
+                    font = ImageFont.truetype(str(p), 48)
+                    if _covers_latin(font):
+                        ok.append(str(p))
+                except OSError:
+                    continue
     if not ok:
-        raise SystemExit("no usable fonts found")
+        raise SystemExit("no usable fonts found (pass --font-dir)")
     return sorted(ok)
 
 
@@ -104,7 +116,6 @@ def _arc(img: Image.Image, strength: float) -> Image.Image:
     """Vertical arc warp: displace columns along a parabola (varsity curve)."""
     w, h = img.size
     bulge = int(abs(strength) * h * 0.4)
-    out = Image.new("RGBA", (w, h + bulge), (0, 0, 0, 0))
     arr, dst = np.asarray(img), np.zeros((h + bulge, w, 4), np.uint8)
     xs = np.arange(w)
     dy = (bulge * (1 - (2 * xs / max(w - 1, 1) - 1) ** 2)).astype(int)
@@ -112,30 +123,39 @@ def _arc(img: Image.Image, strength: float) -> Image.Image:
         dy = bulge - dy
     for x in xs:
         dst[dy[x]:dy[x] + h, x] = arr[:, x]
-    out = Image.fromarray(dst)
-    return out
+    return Image.fromarray(dst)
 
 
 def render_text(rng: random.Random, fonts: list[str], canvas: int = 1024) -> Image.Image | None:
     lines = _lines_with_scale(rng)
     font_path = rng.choice(fonts)
-    base = rng.randint(70, 210)
+    base_size = rng.randint(70, 210)
     fill = tuple(rng.randint(0, 255) for _ in range(3)) + (255,)
     stroke_fill = rng.choice([(255, 255, 255, 255), (0, 0, 0, 255),
                               tuple(rng.randint(0, 255) for _ in range(3)) + (255,)])
 
     pad = 80
-    img = Image.new("RGBA", (canvas * 2, canvas), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    y = pad
+    specs: list[tuple[str, ImageFont.FreeTypeFont, int, int]] = []
+    max_w = canvas * 2
+    total_h = pad * 2
+    measure = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
     for text, scale in lines:
-        size = max(14, int(base * scale))
+        size = max(14, int(base_size * scale))
         try:
             font = ImageFont.truetype(font_path, size)
         except OSError:
             return None
         stroke = rng.randint(3, 12) if (scale >= 0.9 and rng.random() < 0.25) else 0
-        d.text((canvas, y), text, font=font, fill=fill, anchor="ma",
+        x0, _, x1, _ = measure.textbbox((0, 0), text, font=font, stroke_width=stroke)
+        max_w = max(max_w, int(x1 - x0) + 2 * pad)
+        specs.append((text, font, size, stroke))
+        total_h += int(size * 1.25)
+
+    img = Image.new("RGBA", (max_w, max(canvas, total_h)), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    y = pad
+    for text, font, size, stroke in specs:
+        d.text((max_w // 2, y), text, font=font, fill=fill, anchor="ma",
                stroke_width=stroke, stroke_fill=stroke_fill)
         y += int(size * 1.25)
     bbox = img.getbbox()
@@ -145,16 +165,20 @@ def render_text(rng: random.Random, fonts: list[str], canvas: int = 1024) -> Ima
 
     if rng.random() < 0.30:  # arc warp
         img = _arc(img, rng.uniform(-0.8, 0.8))
-    if rng.random() < 0.25:  # glow / soft shadow behind
-        glow = Image.new("RGBA", img.size, (0, 0, 0, 0))
-        a = img.getchannel("A").filter(ImageFilter.GaussianBlur(rng.uniform(4, 12)))
-        col = tuple(rng.randint(0, 255) for _ in range(3))
-        glow.paste(Image.new("RGBA", img.size, col + (255,)), (0, 0), a)
+    if rng.random() < 0.25:  # glow / soft shadow behind (pad before blur; putalpha avoids double-atten)
+        radius = rng.uniform(4, 12)
+        gpad = int(np.ceil(radius * 2))
         off = rng.randint(0, 10)
-        base = Image.new("RGBA", (img.width + off, img.height + off), (0, 0, 0, 0))
-        base.alpha_composite(glow, (off, off))
-        base.alpha_composite(img, (0, 0))
-        img = base
+        W, H = img.width + 2 * gpad + off, img.height + 2 * gpad + off
+        a_pad = Image.new("L", (W, H), 0)
+        a_pad.paste(img.getchannel("A"), (gpad + off, gpad + off))
+        a_blur = a_pad.filter(ImageFilter.GaussianBlur(radius))
+        col = tuple(rng.randint(0, 255) for _ in range(3))
+        layered = Image.new("RGBA", (W, H), col + (255,))
+        layered.putalpha(a_blur)
+        layered.alpha_composite(img, (gpad, gpad))
+        bbox2 = layered.getbbox()
+        img = layered.crop(bbox2) if bbox2 is not None else layered
     if rng.random() < 0.30:  # distress erosion
         arr = np.asarray(img).copy()
         noise = np.random.default_rng(rng.randint(0, 2**31)).random(arr.shape[:2])
@@ -171,13 +195,16 @@ def main() -> None:
     p.add_argument("--out-dir", type=Path, default=Path("data/fg_text"))
     p.add_argument("--n", type=int, default=4000)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--font-dir", action="append", default=[], help="extra directory to scan for fonts")
     args = p.parse_args()
     rng = random.Random(args.seed)
-    fonts = load_fonts()
+    fonts = load_fonts(args.font_dir)
     print(f"{len(fonts)} fonts")
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    written = 0
-    while written < args.n:
+    written = attempts = 0
+    max_attempts = max(100, args.n * 20)
+    while written < args.n and attempts < max_attempts:
+        attempts += 1
         img = render_text(rng, fonts)
         if img is None or img.width < 64 or img.height < 32:
             continue
@@ -187,7 +214,9 @@ def main() -> None:
         written += 1
         if written % 500 == 0:
             print(written, flush=True)
-    print(f"wrote {written} to {args.out_dir}")
+    if written < args.n:
+        raise SystemExit(f"only rendered {written}/{args.n} text images after {attempts} attempts")
+    print(f"wrote {written} to {args.out_dir} ({attempts} attempts)")
 
 
 if __name__ == "__main__":

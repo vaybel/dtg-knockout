@@ -15,25 +15,19 @@ from scipy import ndimage
 from .metrics import RESIDUE_GROUND_TOL, color_distance
 
 
-def _neighbors_or(mask: np.ndarray) -> np.ndarray:
-    g = mask.copy()
-    for dy in (-1, 0, 1):
-        for dx in (-1, 0, 1):
-            if dy or dx:
-                g |= np.roll(np.roll(mask, dy, 0), dx, 1)
-    return g
+_STRUCT8 = np.ones((3, 3), dtype=bool)
 
 
 def _dilate(mask: np.ndarray, iters: int) -> np.ndarray:
-    for _ in range(iters):
-        mask = _neighbors_or(mask)
-    return mask
+    if iters <= 0:
+        return mask.copy()
+    return ndimage.binary_dilation(mask, structure=_STRUCT8, iterations=iters, border_value=0)
 
 
 def _erode(mask: np.ndarray, iters: int) -> np.ndarray:
-    for _ in range(iters):
-        mask = ~_neighbors_or(~mask)
-    return mask
+    if iters <= 0:
+        return mask.copy()
+    return ~_dilate(~mask, iters)
 
 
 def refine_alpha(

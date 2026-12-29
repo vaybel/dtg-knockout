@@ -8,6 +8,8 @@ and the no-GT gate (``boundary_ground_residue``) matches what will police it in 
 
 from __future__ import annotations
 
+import re
+
 import numpy as np
 
 SHADOW_K_MIN = 0.78
@@ -17,12 +19,17 @@ RESIDUE_GROUND_TOL = 0.12
 # with dist < RESIDUE_GROUND_TOL, so a gate at the same tol would be satisfied by construction.
 # The margin lets the gate still catch near-ground halo that refine intentionally kept.
 GATE_GROUND_TOL = 0.16
-_ROOT3 = np.sqrt(3.0)
+_ROOT3 = np.float32(np.sqrt(3.0))
+_HEX_RE = re.compile(r"^#?[0-9a-fA-F]{6}$")
 
 
 def hex_to_rgb01(h: str) -> np.ndarray:
-    h = h.lstrip("#")
-    return np.array([int(h[i : i + 2], 16) for i in (0, 2, 4)], dtype=np.float32) / 255.0
+    s = h.strip()
+    if not _HEX_RE.match(s):
+        raise ValueError(f"expected 6-digit hex color, got {h!r}")
+    s = s.lstrip("#")
+    vals = [int(s[i : i + 2], 16) for i in (0, 2, 4)]
+    return np.array(vals, dtype=np.float32) / 255.0
 
 
 def color_distance(rgb01: np.ndarray, bg01: np.ndarray) -> np.ndarray:
@@ -54,17 +61,42 @@ def visible_bad_frac(
 
     The doctrine label: a knockout is married to one garment color, so the only defect that
     exists is one the customer can see on that garment. Alpha disagreement within
-    ``edge_slack_px`` of the GT contour is AA/edge jitter, invisible at print scale — ignored.
+    ``edge_slack_px`` of ink that actually SURVIVED (``pred & gt``) is AA/edge jitter, ignored;
+    missing strokes (whether partially dropped thin rules, lost lines joined to a kept block,
+    or completely dropped components) are never excused beyond ``edge_slack_px`` of surviving
+    ink, and poorly-surviving components (<50% kept) are never excused by neighboring ink.
     """
     from scipy import ndimage
 
+    if edge_slack_px < 0:
+        raise ValueError(f"edge_slack_px must be >= 0, got {edge_slack_px}")
     p = pred01 >= 0.5
     g = gt01 >= 0.5
     disagree = p ^ g
     if not disagree.any():
         return 0.0
-    contour = g ^ ndimage.binary_erosion(g, border_value=0)
-    edge_zone = ndimage.binary_dilation(contour, iterations=edge_slack_px)
+    if edge_slack_px == 0:
+        edge_zone = np.zeros_like(g, dtype=bool)
+    else:
+        surv = p & g
+        if not surv.any():
+            edge_zone = np.zeros_like(g, dtype=bool)
+        else:
+            glabels, ng = ndimage.label(g)
+            if ng:
+                g_areas = np.bincount(glabels.ravel(), minlength=ng + 1)[1:]
+                kept_per_comp = ndimage.sum_labels(p, glabels, index=np.arange(1, ng + 1))
+                survived = np.zeros(ng + 1, dtype=bool)
+                # Require meaningful survival (>=50% of component kept) so a 1-pixel survivor
+                # or a completely missing line next to another kept component is never excused.
+                survived[1:] = (kept_per_comp / np.maximum(g_areas, 1)) >= 0.50
+                missing_gt = g & ~survived[glabels]
+            else:
+                missing_gt = np.zeros_like(g, dtype=bool)
+            # Only excuse disagreed pixels within edge_slack_px of ink that ACTUALLY survived;
+            # dropped halves of thin rules or lost strokes attached to a kept block sit far
+            # from surviving ink and are counted as visible error.
+            edge_zone = ndimage.binary_dilation(surv, iterations=edge_slack_px) & ~missing_gt
     vis = flat_distance(rgb01, garment01) > vis_tol
     return float((disagree & ~edge_zone & vis).mean())
 
@@ -82,17 +114,16 @@ def boundary_ground_residue(
     it, and on tonal-collision art invisible to any color-keyed signal; budget for that tail
     via the fallback path, not this gate.
     """
+    from scipy import ndimage
+
     opaque = alpha01 >= 0.5
     band = ~opaque
     if not band.any() or band.all():
         return 0.0
-    for _ in range(band_px):
-        grown = band.copy()
-        for dy in (-1, 0, 1):
-            for dx in (-1, 0, 1):
-                if dy or dx:
-                    grown |= np.roll(np.roll(band, dy, 0), dx, 1)
-        band = grown
+    if band_px > 0:
+        band = ndimage.binary_dilation(
+            band, structure=np.ones((3, 3), dtype=bool), iterations=band_px, border_value=0
+        )
     contour = opaque & band
     n = int(contour.sum())
     if not n:

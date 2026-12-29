@@ -46,9 +46,7 @@ breaks down:
   Both answer *"what is the subject?"*, not *"what isn't the background?"*
 - **So they delete disjoint elements.** A tagline or logo set apart from the main graphic isn't
   "salient," so it gets dropped. For a print design that is a broken product.
-- **They ignore the one thing we know for certain — the background color.** They are
-  general-purpose and get no hint; they guess.
-- **They don't use the one signal we always have — the garment color.** Being general-purpose,
+- **They ignore the one signal we always have — the known garment color.** Being general-purpose,
   they infer the background (or ignore color entirely) rather than being told exactly which color
   to remove — the piece of information a print pipeline always knows.
 - **And the practical costs add up.** Commercial APIs can get expensive at volume; generative /
@@ -158,7 +156,9 @@ is structural (moth-eaten speckle). That reduces the policy to four rules:
    shift doesn't.
 
 The model + `refine.py` handle rules 1, 2 and 4 (that's what the training distribution teaches);
-`cleanup.py` enforces rule 3 deterministically on the final binary alpha.
+`cleanup.py` enforces rule 3's 1-2px despeckle and color-keyed hole/chip repairs at model/design
+resolution (full ~1mm print-scale minimum-feature filtering is deferred to print resolution so
+small text is never shredded).
 
 One standing caveat: a knockout is **married to the garment color it was keyed against**. Removal
 of garment-colored regions is lossless only on that garment — reuse the same cutout on a different
@@ -183,17 +183,24 @@ safety net. Higher training resolution reduces the residual over-crop.
 
 ```
 knockout/
-  router.py            upstream gate: knockout vs full-bleed (should we remove the bg at all?)
+  router.py            upstream gate: knockout vs full-bleed vs mockup reject
   synth_composite.py   dataset generator: transparent PNGs → (input, alpha, bg_hex) composites
+  synth_text.py        procedural typography foreground generator
   base_colors.py       example garment-color distribution (sampling weights)
-  dataset.py           loader: RGB + color-distance-to-bg channel → alpha
+  corpus_filter.py     foreground-corpus hygiene (photo and damaged-alpha filters)
+  pull_openclipart.py  CC0 Openclipart SVG rasterizer for foreground diversity
+  shard_composites.py  symlink shard splitter for large composite pools
+  dataset.py           loader: pad-to-square RGB + color-distance-to-bg channel → alpha
   model.py             background-conditioned matting U-Net (~2M params)
-  losses.py            boundary-weighted BCE + L1 + Laplacian, over-crop penalty
-  metrics.py           color-distance signal, deterministic boundary-residue gate, GT scores
+  losses.py            boundary-weighted BCE + L1 + Laplacian + doctrine terms
+  metrics.py           color-distance signal, boundary-residue telemetry, GT scores
   refine.py            deterministic edge decontamination (halo strip) on the model's alpha
-  cleanup.py           minimum-feature cleanup: fill micro-holes, drop micro-specks
-  train.py             training loop (MPS / CUDA / CPU)
-  eval.py              held-out eval + deterministic gate
+  cleanup.py           minimum-feature & confidence-guarded hygiene cleanup
+  gate.py              deterministic garment-composite quality gate (ship vs fallback)
+  train.py             training loop (CUDA / MPS / CPU)
+  eval.py              held-out eval + production post-op chain & gate
+  export_onnx.py       ONNX export with torch/ORT parity check
+  pretrained.py        safetensors + config.json Hub/local loader
 ```
 
 ## Quickstart
@@ -202,14 +209,15 @@ knockout/
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
-# 1. Build a dataset from a directory of transparent-PNG foregrounds
-python -m knockout.synth_composite --fg-dir <foregrounds/> --out-dir data/train --n 20000
+# 1. Build train and independent val datasets from transparent-PNG foregrounds
+python -m knockout.synth_composite --fg-dir <train-foregrounds/> --out-dir data/train --n 20000 --seed 0
+python -m knockout.synth_composite --fg-dir <val-foregrounds/> --out-dir data/val --n 1000 --seed 1
 
-# 2. Train (MPS on Apple Silicon, CUDA on NVIDIA, else CPU)
-python -m knockout.train --data data/train --epochs 14 --size 256 --device mps
+# 2. Train (CUDA on NVIDIA, MPS on Apple Silicon, else CPU)
+python -m knockout.train --data data/train --epochs 14 --size 256 --device auto
 
-# 3. Evaluate on a held-out set
-python -m knockout.eval --data data/val --ckpt checkpoints/best.pt
+# 3. Evaluate on the held-out set at matching resolution
+python -m knockout.eval --data data/val --ckpt checkpoints/best.pt --size 256 --device auto
 ```
 
 At inference the model takes an image plus its known background hex, builds the color-distance

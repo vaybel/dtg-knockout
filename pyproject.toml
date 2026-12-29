@@ -24,6 +24,15 @@ train = [
   "safetensors>=0.4",
   "huggingface_hub>=0.23",
 ]
+export = [
+  "torch>=2.4",
+  "onnx>=1.16",
+  "onnxruntime>=1.17",
+]
+corpus = [
+  "cairosvg>=2.7",
+  "datasets>=2.19",
+]
 
 [project.urls]
 Homepage = "https://github.com/vaybel/dtg-knockout"

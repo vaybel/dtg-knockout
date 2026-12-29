@@ -45,6 +45,99 @@ def check(name: str, img: Image.Image, expected: str, **kw) -> bool:
     return ok
 
 
+def test_die_cut_on_white_touching_edge_routes_knockout() -> None:
+    assert should_remove_background(die_cut_on_white_touching_edge()).verdict == "knockout"
+
+
+def test_aop_pattern_routes_full_bleed() -> None:
+    assert should_remove_background(aop_pattern()).verdict == "full_bleed"
+
+
+def test_solid_inset_art_routes_knockout() -> None:
+    assert should_remove_background(solid_inset_art()).verdict == "knockout"
+
+
+def test_product_is_aop_overrides() -> None:
+    assert should_remove_background(solid_inset_art(), product_is_aop=True).verdict == "full_bleed"
+    assert should_remove_background(aop_pattern(), product_is_aop=False).verdict == "knockout"
+    # With known_bg_hex passed, geometry stays active even when product_is_aop=False.
+    assert should_remove_background(
+        aop_pattern(), known_bg_hex="#f0f0f0", product_is_aop=False
+    ).verdict == "full_bleed"
+
+
+def test_dark_edge_to_edge_poster_on_light_garment_routes_full_bleed() -> None:
+    """An edge-to-edge dark poster on a white or sage garment must stay full_bleed (not flip
+    to knockout when border color is outside production's drift radius)."""
+    poster = np.full((256, 256, 3), (18, 22, 28), np.uint8)
+    poster[40:216, 40:216] = (230, 190, 40)
+    for bg in ("#ffffff", "#8fa38b"):
+        d = should_remove_background(_img(poster), known_bg_hex=bg, product_is_aop=False)
+        assert d.verdict == "full_bleed", (bg, d)
+
+
+def test_decorative_edge_strokes_do_not_hide_large_known_ground() -> None:
+    """A 4px red decorative border on a white canvas with known_bg_hex=#ffffff must retain the
+    80% white interior ground and route knockout."""
+    a = np.full((256, 256, 3), 255, np.uint8)
+    a[78:178, 78:178] = (0, 0, 0)
+    a[:4, :] = (200, 30, 30)
+    a[-4:, :] = (200, 30, 30)
+    a[:, :4] = (200, 30, 30)
+    d = should_remove_background(_img(a), known_bg_hex="#ffffff", product_is_aop=False)
+    assert d.verdict == "knockout", d
+    assert d.signals["ground_frac"] > 0.75
+
+
+def test_narrow_uniform_known_color_frame_routes_knockout() -> None:
+    """A solid red square inset 5px inside a matching white canvas has a continuous matching
+    exterior frame and routes knockout."""
+    a = np.full((256, 256, 3), 255, np.uint8)
+    a[5:-5, 5:-5] = (200, 30, 30)
+    d = should_remove_background(_img(a), known_bg_hex="#ffffff", product_is_aop=False)
+    assert d.verdict == "knockout", d
+
+
+def test_path_input_is_accepted(tmp_path) -> None:
+    p = tmp_path / "inset.png"
+    solid_inset_art().save(p)
+    d = should_remove_background(p, known_bg_hex="#f0f0f0")
+    assert d.verdict == "knockout"
+
+
+def test_narrow_chroma_key_border_routes_knockout() -> None:
+    """Narrow chroma-key borders (5px, 12px edge contact, 3px, and 4px around textured
+    grayscale art) must all route knockout."""
+    a5 = np.full((256, 256, 3), (0, 177, 64), np.uint8)
+    a5[5:-5, 5:-5] = (200, 30, 30)
+    assert should_remove_background(_img(a5), known_bg_hex="#00b140", product_is_aop=False).verdict == "knockout"
+
+    a_touch = a5.copy()
+    a_touch[:5, 100:112] = (200, 30, 30)
+    assert should_remove_background(_img(a_touch), known_bg_hex="#00b140", product_is_aop=False).verdict == "knockout"
+
+    a3 = np.full((256, 256, 3), (0, 177, 64), np.uint8)
+    a3[3:-3, 3:-3] = (200, 30, 30)
+    assert should_remove_background(_img(a3), known_bg_hex="#00b140", product_is_aop=False).verdict == "knockout"
+
+    rng = np.random.default_rng(0)
+    a4 = np.full((256, 256, 3), (0, 177, 64), np.uint8)
+    g = np.clip(128 + rng.normal(0, 12, (248, 248)), 0, 255).astype(np.uint8)
+    a4[4:-4, 4:-4] = np.stack([g, g, g], -1)
+    assert should_remove_background(_img(a4), known_bg_hex="#00b140", product_is_aop=False).verdict == "knockout"
+
+
+def test_edge_touch_on_drifted_ground_routes_knockout() -> None:
+    """Edge touches on a drifted ground (#dcdcdc vs requested #ffffff, within drift radius)
+    must route knockout even when border_support drops below 60%."""
+    a = np.full((256, 256, 3), 220, np.uint8)  # #dcdcdc (0.137 from #ffffff)
+    a[60:200, 60:200] = (200, 30, 30)
+    a[:8, 20:230] = (200, 30, 30)
+    a[-8:, 20:230] = (200, 30, 30)
+    d = should_remove_background(_img(a), known_bg_hex="#ffffff", product_is_aop=False)
+    assert d.verdict == "knockout", d
+
+
 def main() -> None:
     results = [
         check("die-cut on white, edge-touch -> knockout", die_cut_on_white_touching_edge(), "knockout"),

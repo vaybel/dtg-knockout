@@ -1,9 +1,9 @@
 """Matting loss: boundary-weighted BCE + L1 + Laplacian-pyramid (edge sharpness).
 
-Contour pixels are upweighted so the model learns crisp edges — the v1 gap. The band is a
+Contour pixels are upweighted so the model learns crisp edges. The band is a
 morphological gradient of the target (dilate − erode), computed with max-pool so it stays on-device.
 
-v12 doctrine terms (opt-in when rgb/dist/garment are supplied): visibility weighting (errors
+Doctrine terms (opt-in when rgb/dist/garment are supplied): visibility weighting (errors
 visible on the garment cost more), fringe penalty (kept ground-colored contour), and
 decisiveness+mottle (commit to whole-region keep/drop in the flat ground zone, penalizing only
 excess transitions vs GT so intentional distress is not punished). Constants mirror gate.py.
@@ -25,11 +25,24 @@ def _smoothstep(t: torch.Tensor) -> torch.Tensor:
     return t * t * (3 - 2 * t)
 
 
-def _grad_mag(rgb: torch.Tensor) -> torch.Tensor:
-    """Per-channel finite-difference gradient magnitude, max over channels (B,1,H,W)."""
-    dx = F.pad((rgb[:, :, :, 1:] - rgb[:, :, :, :-1]).abs(), (0, 1, 0, 0))
-    dy = F.pad((rgb[:, :, 1:, :] - rgb[:, :, :-1, :]).abs(), (0, 0, 0, 1))
-    return (dx + dy).amax(dim=1, keepdim=True)
+def _grad_mag(rgb: torch.Tensor, tol_px: int = 7) -> torch.Tensor:
+    """Gradient magnitude matching ``np.gradient`` + ``hypot`` + ``maximum_filter(tol_px)``.
+
+    Uses central differences in the interior and one-sided differences on the outer 1px
+    border so training and ``gate.channel_grad`` agree everywhere, including frame edges.
+    """
+    dx = torch.empty_like(rgb)
+    dx[:, :, :, 1:-1] = 0.5 * (rgb[:, :, :, 2:] - rgb[:, :, :, :-2])
+    dx[:, :, :, 0] = rgb[:, :, :, 1] - rgb[:, :, :, 0]
+    dx[:, :, :, -1] = rgb[:, :, :, -1] - rgb[:, :, :, -2]
+
+    dy = torch.empty_like(rgb)
+    dy[:, :, 1:-1, :] = 0.5 * (rgb[:, :, 2:, :] - rgb[:, :, :-2, :])
+    dy[:, :, 0, :] = rgb[:, :, 1, :] - rgb[:, :, 0, :]
+    dy[:, :, -1, :] = rgb[:, :, -1, :] - rgb[:, :, -2, :]
+
+    mag = torch.hypot(dx, dy).amax(dim=1, keepdim=True)
+    return F.max_pool2d(mag, tol_px, stride=1, padding=tol_px // 2)
 
 
 def _tv(x: torch.Tensor) -> torch.Tensor:
@@ -47,6 +60,8 @@ def _gauss_kernel(device: torch.device) -> torch.Tensor:
 def _pyramid(x: torch.Tensor, kernel: torch.Tensor, levels: int = 4) -> list[torch.Tensor]:
     out, cur = [], x
     for _ in range(levels):
+        if min(cur.shape[-2:]) <= 2:
+            break
         blur = F.conv2d(F.pad(cur, (2, 2, 2, 2), mode="reflect"), kernel)
         down = blur[:, :, ::2, ::2]
         up = F.interpolate(down, size=cur.shape[-2:], mode="bilinear", align_corners=False)
@@ -82,7 +97,7 @@ def matte_loss(
     trades over-crop for halo (fg_weight=1.6 measurably dropped gate-pass, so kept near 1).
 
     When ``rgb`` (B3HW), ``dist`` (B1HW shaded color-distance channel), and ``garment`` (B3)
-    are supplied, the v12 doctrine terms are added.
+    are supplied, the doctrine terms are added.
     """
     pred = torch.sigmoid(logits)
     w = 1.0 + boundary_w * _boundary_band(target)
@@ -109,8 +124,11 @@ def matte_loss(
         loss = loss + lam_f * fringe
         if rgb is not None:
             flat_zone = ground * (_grad_mag(rgb) < EDGE_TAU).float()
-            # decisiveness: no mid-confidence dither where the decision is invisible
-            decis = (flat_zone * pred * (1 - pred)).mean()
+            # decisiveness: continuous penalty capped at 0.25 on the wrong side of 0.5 (zero
+            # wrong-way gradient) and p*(1-p) on the target-aligned side to sharpen confidence
+            aligned = (pred.detach() >= 0.5) == (target >= 0.5)
+            decis_px = torch.where(aligned, pred * (1 - pred), torch.full_like(pred, 0.25))
+            decis = (flat_zone * decis_px).mean()
             # mottle: only EXCESS transitions vs GT (intentional distress has GT transitions too)
             mottle = (flat_zone * (_tv(pred) - _tv(target)).clamp(min=0)).mean()
             loss = loss + lam_d * decis + lam_m * mottle

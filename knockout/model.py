@@ -43,6 +43,9 @@ class _Block(nn.Module):
 class KnockoutMatte(nn.Module):
     def __init__(self, in_ch: int = 4, width: int = 32, depth: int = 4) -> None:
         super().__init__()
+        self.in_ch = in_ch
+        self.width = width
+        self.depth = depth
         chs = [width * (2**i) for i in range(depth)]  # 32,64,128,256
         self.inc = _Block(in_ch, chs[0])
         self.downs = nn.ModuleList(_Block(chs[i], chs[i + 1]) for i in range(depth - 1))

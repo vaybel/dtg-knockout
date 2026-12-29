@@ -34,8 +34,8 @@ BASE_COLOR_WEIGHTS: list[tuple[str, int]] = [
 ]
 
 # White dominates raw counts but is the easy case (art rarely white); damp it hard so the model
-# sees plenty of the dark/color grounds where halos actually happen. v1 ran 0.15 (~60% white);
-# 0.08 brings white to ~38% to train edges on colored grounds.
+# sees plenty of the dark/color grounds where halos actually happen (0.08 brings white to ~44%
+# under the weights above).
 _WHITE_DAMP = 0.08
 
 
@@ -47,6 +47,8 @@ def _weights() -> tuple[list[str], list[float]]:
     return hexes, weights
 
 
+_HEXES, _WEIGHTS = _weights()
+
+
 def sample_base_hex(rng: random.Random) -> str:
-    hexes, weights = _weights()
-    return rng.choices(hexes, weights=weights, k=1)[0]
+    return rng.choices(_HEXES, weights=_WEIGHTS, k=1)[0]

@@ -22,9 +22,12 @@ to co-fire (texture + monochrome + photographic) so busy digital art is not mist
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageFilter
+
+from .metrics import hex_to_rgb01
 
 # Border uniform below this std => a solid ground is present (a background to remove).
 BORDER_UNIFORM_STD = 0.05
@@ -50,6 +53,9 @@ FABRIC_PHOTO_MIN = 0.45     # soft-gradient fraction above this = photographic, 
 # these reaches the edges but is still a knockout, not full-bleed.
 CHROMA_KEYS = [(0, 177, 64), (0, 255, 0), (0, 71, 187), (0, 0, 255), (255, 0, 255)]
 CHROMA_TOL = 0.22
+# Matches production's drift-aware ground selector (model_knockout._DRIFT_RADIUS): observed
+# border color is trusted as a drifted ground only when within this distance of known_bg_hex.
+DRIFT_RADIUS = 0.20
 
 
 @dataclass
@@ -68,8 +74,7 @@ class RouteDecision:
 
 
 def _hex_to_rgb01(h: str) -> np.ndarray:
-    h = h.lstrip("#")
-    return np.array([int(h[i : i + 2], 16) for i in (0, 2, 4)], dtype=np.float32) / 255.0
+    return hex_to_rgb01(h)
 
 
 def corner_texture(im: Image.Image, frac: float = 0.14) -> float:
@@ -115,16 +120,32 @@ def _is_chroma(rgb01: np.ndarray) -> bool:
     )
 
 
+def _chroma_ring_stats(pixels: np.ndarray) -> tuple[float, float]:
+    """Return (max_chroma_support, matching_pixel_std) across CHROMA_KEYS."""
+    best_frac = 0.0
+    best_std = 1.0
+    for c in CHROMA_KEYS:
+        key = np.array(c, np.float32) / 255.0
+        m = np.linalg.norm(pixels - key[None, :], axis=-1) < CHROMA_TOL
+        frac = float(m.mean())
+        if frac > best_frac:
+            best_frac = frac
+            best_std = float(pixels[m].std(0).mean()) if m.any() else 1.0
+    return best_frac, best_std
+
+
 def should_remove_background(
-    image: Image.Image | str,
+    image: Image.Image | str | Path,
     known_bg_hex: str | None = None,
     product_is_aop: bool | None = None,
     size: int = 256,
 ) -> RouteDecision:
     """Route an image to knockout / full_bleed / reject.
 
-    `product_is_aop` wins outright when known. Otherwise geometry (border uniformity, edge coverage)
-    is measured on a `size`-px thumbnail, while fabric texture is measured on the full-res image.
+    `product_is_aop=True` always routes `full_bleed`; `product_is_aop=False` shortcuts to
+    `knockout` only when `known_bg_hex` is omitted (pass `known_bg_hex` to keep geometry and
+    mockup checks active). Geometry (border uniformity, edge coverage) is measured on a
+    `size`-px thumbnail, while fabric texture is measured on the full-res image.
     """
     if product_is_aop is True:
         return RouteDecision("full_bleed", 1.0, "product is all-over-print", {})
@@ -133,8 +154,11 @@ def should_remove_background(
         # input might be a garment photo rather than a flat design.
         return RouteDecision("knockout", 1.0, "product is a standard placement", {})
 
-    im = Image.open(image) if isinstance(image, str) else image
-    im = im.convert("RGB")
+    if isinstance(image, (str, Path)):
+        with Image.open(image) as opened:
+            im = opened.convert("RGB")
+    else:
+        im = image.convert("RGB")
     tex = corner_texture(im)  # native resolution — before any downsample
     r = np.asarray(im.resize((size, size)), np.float32) / 255.0
 
@@ -142,12 +166,33 @@ def should_remove_background(
     ring = np.concatenate(
         [r[:b].reshape(-1, 3), r[-b:].reshape(-1, 3), r[:, :b].reshape(-1, 3), r[:, -b:].reshape(-1, 3)]
     )
+    b2 = 2
+    ring2 = np.concatenate(
+        [r[:b2].reshape(-1, 3), r[-b2:].reshape(-1, 3), r[:, :b2].reshape(-1, 3), r[:, -b2:].reshape(-1, 3)]
+    )
     border_rgb = np.median(ring, 0)
     border_std = float(ring.std(0).mean())
+    border_support = float((np.linalg.norm(ring - border_rgb[None, :], axis=-1) / np.sqrt(3.0) < 0.06).mean())
 
-    ref = _hex_to_rgb01(known_bg_hex) if known_bg_hex else border_rgb
-    dist = np.linalg.norm(r - ref[None, None], axis=-1) / np.sqrt(3.0)
-    ground = dist < 0.10
+    known_rgb = hex_to_rgb01(known_bg_hex) if known_bg_hex is not None else None
+    border_drift = (
+        float(np.linalg.norm(border_rgb - known_rgb) / np.sqrt(3.0))
+        if known_rgb is not None
+        else 0.0
+    )
+    # Match production's drift rule: observed border_rgb is authorized as a drifted ground only
+    # when known_bg_hex is omitted OR border_rgb stays within DRIFT_RADIUS of known_rgb.
+    # Retaining known_ground alongside authorized obs_ground prevents decorative colored edge
+    # strokes from hiding a large requested ground, and prevents edge-to-edge dark posters on
+    # light garments from hijacking ref and flipping full_bleed -> knockout.
+    obs_ground = (np.linalg.norm(r - border_rgb[None, None], axis=-1) / np.sqrt(3.0)) < 0.10
+    if known_rgb is None:
+        border_authorized = True
+        ground = obs_ground
+    else:
+        known_ground = (np.linalg.norm(r - known_rgb[None, None], axis=-1) / np.sqrt(3.0)) < 0.10
+        border_authorized = border_drift < DRIFT_RADIUS
+        ground = (known_ground | obs_ground) if border_authorized else known_ground
     ground_frac = float(ground.mean())
 
     band = np.zeros((size, size), bool)
@@ -155,52 +200,66 @@ def should_remove_background(
     band[:m] = band[-m:] = band[:, :m] = band[:, -m:] = True
     edge_cover = float((~ground)[band].mean())
 
+    chroma4, chroma4_std = _chroma_ring_stats(ring)
+    chroma2, chroma2_std = _chroma_ring_stats(ring2)
+    is_chroma_backdrop = (
+        (chroma4 >= 0.70 and chroma4_std < 0.08)
+        or (chroma2 >= 0.85 and chroma2_std < 0.08)
+    )
+
     signals = dict(
         corner_texture=round(tex, 2),
         border_std=round(border_std, 3),
+        border_support=round(border_support, 3),
         edge_cover=round(edge_cover, 3),
         ground_frac=round(ground_frac, 3),
     )
+    if known_rgb is not None:
+        signals["bg_match"] = round(border_drift, 3)
 
-    # Chroma-key backdrop => knockout regardless of edge coverage (die-cut reaching the edges).
-    if _is_chroma(border_rgb) and border_std < BORDER_UNIFORM_STD:
+    # Flat chroma-key backdrop => knockout regardless of edge coverage, narrow width, edge
+    # contacts, or textured artwork interiors (chroma keys have high saturation and low pixel
+    # std, never matching muted knit fabric mockups).
+    if is_chroma_backdrop:
         return RouteDecision("knockout", 0.9, "chroma-key backdrop", signals)
 
-    # Full-bleed requires little removable ground. Edge coverage and a patterned border only
-    # decide full-bleed once the ground is already gone; with substantial ground present, an
-    # edge-touching subject is still a knockout. ground_frac gates the verdict. A full-frame
-    # scene inside a thin solid frame therefore routes knockout — the keeper strips the frame
-    # ring and keeps the scene, which the downstream quality gate polices.
-    low_ground = ground_frac < GROUND_FRAC_FULLBLEED
+    # Check photographic fabric mockup cues lazily only when corner_texture triggers, and
+    # evaluate mockup rejection BEFORE full_bleed so a garment photo never ships opaque.
+    is_mockup = False
+    if tex >= FABRIC_TEXTURE:
+        sat, photo = _mockup_signals(im)
+        signals["corner_sat"] = round(sat, 3)
+        signals["photo"] = round(photo, 3)
+        is_mockup = (FABRIC_SAT_MIN <= sat <= FABRIC_SAT_MAX) and (photo >= FABRIC_PHOTO_MIN)
+    if is_mockup:
+        return RouteDecision(
+            "reject", round(min(1.0, 0.5 + 0.1 * (tex - FABRIC_TEXTURE)), 2),
+            "monochrome, photographic, textured corners — a garment mockup, not flat art",
+            signals,
+        )
+
+    # A continuous, perfectly uniform exterior margin matching the authorized ground is a thin
+    # solid frame around a scene -> knockout, even when global ground_frac is below 0.15.
+    uniform_margin = (
+        border_authorized
+        and border_std < BORDER_UNIFORM_STD
+        and border_support >= 0.95
+    )
+
+    # Full-bleed requires little removable ground and no continuous matching exterior frame.
+    low_ground = ground_frac < GROUND_FRAC_FULLBLEED and not uniform_margin
     if low_ground and border_std >= BORDER_UNIFORM_STD:
         conf = min(1.0, 0.5 + 5 * (border_std - BORDER_UNIFORM_STD))
         return RouteDecision("full_bleed", round(conf, 2), "patterned border, no removable ground", signals)
     if low_ground and edge_cover >= EDGE_COVER_FULLBLEED:
         return RouteDecision("full_bleed", 0.7, "artwork reaches the edges, no removable ground", signals)
 
-    # Substantial removable ground (or a clean solid margin): knockout, unless it's a mockup.
-    # Reject only when all three fabric cues co-fire — texture alone is busy art, not a garment.
-    # A full-frame photographic scene design still trips this (it is genuinely photographic and
-    # colored); reject is the safe direction (review), so that residual FP is left as-is.
-    if tex >= FABRIC_TEXTURE:
-        sat, photo = _mockup_signals(im)
-        signals["corner_sat"] = round(sat, 3)
-        signals["photo"] = round(photo, 3)
-        if FABRIC_SAT_MIN <= sat <= FABRIC_SAT_MAX and photo >= FABRIC_PHOTO_MIN:
-            return RouteDecision(
-                "reject", round(min(1.0, 0.5 + 0.1 * (tex - FABRIC_TEXTURE)), 2),
-                "monochrome, photographic, textured corners — a garment mockup, not flat art",
-                signals,
-            )
-
     # Clean inset artwork on a solid garment-color ground => knockout.
-    if known_bg_hex is not None:
-        bg_match = float(np.linalg.norm(border_rgb - _hex_to_rgb01(known_bg_hex)) / np.sqrt(3.0))
-        signals["bg_match"] = round(bg_match, 3)
-        if bg_match > 0.25:
+    if known_rgb is not None:
+        if border_drift > 0.25:
             return RouteDecision(
                 "knockout", 0.55,
-                "inset on a solid ground, but its color doesn't match the known garment — review",
+                "substantial known ground present, but border color differs from known garment — review",
                 signals,
             )
         return RouteDecision("knockout", 0.9, "inset artwork on the known garment-color ground", signals)

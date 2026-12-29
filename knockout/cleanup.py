@@ -74,10 +74,10 @@ def cleanup_alpha(
     dist = color_distance(rgb01, bg01) if rgb01 is not None and bg01 is not None else None
 
     if conf01 is not None and dist is not None:
-        from .gate import EDGE_TAU, GROUND_TOL, VIS_TOL, _channel_grad
+        from .gate import EDGE_TAU, GROUND_TOL, VIS_TOL, channel_grad
 
         g = garment01 if garment01 is not None else bg01
-        flat = _channel_grad(rgb01) < EDGE_TAU
+        flat = channel_grad(rgb01) < EDGE_TAU
         free = flat & (dist < GROUND_TOL) & (flat_distance(rgb01, g) < VIS_TOL)
         a &= ~(free & (conf01 < HYGIENE_CONF_KEEP))
 
@@ -101,28 +101,42 @@ def cleanup_alpha(
                     kill[1:] = dust
                     a[kill[labels]] = False
 
-    if min_island_area > 0:
+    if min_island_area > 0 or (dist is not None and ground_area_frac > 0):
         labels, n = ndimage.label(a)
         if n:
             areas = np.bincount(labels.ravel())
-            drop = areas < min_island_area
-            if dist is not None:
+            drop = areas < min_island_area if min_island_area > 0 else np.zeros(n + 1, bool)
+            if dist is not None and ground_area_frac > 0:
+                from .gate import VIS_TOL
+
+                g = garment01 if garment01 is not None else bg01
+                vis = flat_distance(rgb01, g)
                 ground_cap = max(min_island_area, int(ground_area_frac * a.size))
-                mean_d = ndimage.mean(dist, labels, index=np.arange(1, n + 1))
+                idx = np.arange(1, n + 1)
+                mean_d = ndimage.mean(dist, labels, index=idx)
+                mean_vis = ndimage.mean(vis, labels, index=idx)
+                vis_px = ndimage.sum_labels(vis >= VIS_TOL, labels, index=idx)
                 ground = np.zeros(n + 1, bool)
-                ground[1:] = (areas[1:] < ground_cap) & (mean_d < ground_tol)
+                # Guard against chips whose average visibility is diluted below VIS_TOL while
+                # still containing a visible multi-pixel artwork core.
+                ground[1:] = (
+                    (areas[1:] < ground_cap)
+                    & (mean_d < ground_tol)
+                    & (mean_vis < VIS_TOL)
+                    & (vis_px < max(min_island_area, 4))
+                )
                 drop |= ground
             drop[0] = False
             a[drop[labels]] = False
 
-    if min_hole_area > 0:
+    if min_hole_area > 0 or dist is not None:
         labels, n = ndimage.label(~a)
         if n:
             border = np.zeros_like(a)
             border[0, :] = border[-1, :] = border[:, 0] = border[:, -1] = True
             open_ids = np.unique(labels[border])
             areas = np.bincount(labels.ravel())
-            fill = areas < min_hole_area
+            fill = areas < min_hole_area if min_hole_area > 0 else np.zeros(n + 1, bool)
             if dist is not None:
                 mean_d = ndimage.mean(dist, labels, index=np.arange(1, n + 1))
                 ink_hole = np.zeros(n + 1, bool)
